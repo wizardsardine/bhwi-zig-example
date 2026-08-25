@@ -1,28 +1,34 @@
-/* C interface over bhwi's sans-io BitBox02 protocol interpreter.
+/* C interface over bhwi's sans-io common interpreter surface.
  *
- * The library contains NO IO: the caller owns the transport (USB HID, TCP, ...),
- * the U2F-HID framing, the HWW retry protocol and the driving loop. What crosses
- * this interface is only `(payload bytes, encrypted flag)` out and reply bytes in.
+ * One device-generic API drives every supported device (BitBox02, Ledger);
+ * only the interpreter constructor is per-device. The library contains NO IO:
+ * the caller owns the transport (USB HID, TCP, ...), the per-device wire
+ * framing (U2F-HID + HWW retry for BitBox, Ledger-HID or speculos TCP for
+ * Ledger), and the driving loop. What crosses this interface is only
+ * `(payload bytes, encrypted flag)` out and reply bytes in.
  *
  * Driving model, per logical command:
- *   1. interp = bhwi_interp_new(noise, network)
+ *   1. interp = bhwi_interp_new_bitbox(noise, network)  |  bhwi_interp_new_ledger()
  *   2. bhwi_interp_start(interp, cmd, ...)   -> first payload to send
- *   3. send payload, read the device reply (ACK-stripped), feed it to
+ *   3. send payload, read the device reply, feed it to
  *      bhwi_interp_exchange(...)             -> next payload, or done = 1
  *   4. repeat 3 until done, then bhwi_interp_end(interp, &response)
  *
  * Contract:
  * - Single-threaded use only. `bhwi_last_error()` is thread-local.
- * - The noise handle MUST outlive any interpreter created from it, and MUST NOT
- *   be freed or accessed while an interpreter is alive — except
- *   `bhwi_noise_take_pairing_code`, which is explicitly allowed at any time.
- * - Byte buffers returned through `uint8_t **` are owned by the caller and freed
- *   with `bhwi_bytes_free`; strings with `bhwi_string_free`.
+ * - The noise handle (BitBox-only) MUST outlive any BitBox interpreter created
+ *   from it, and MUST NOT be freed or accessed while such an interpreter is
+ *   alive — except `bhwi_noise_take_pairing_code`, allowed at any time.
+ * - Byte buffers returned through `uint8_t **` are owned by the caller and
+ *   freed with `bhwi_bytes_free`; strings with `bhwi_string_free`.
  * - `bhwi_interp_start` consumes the command handle, and `bhwi_interp_end`
  *   consumes the interpreter handle, in both cases even on error.
- * - Unlock/pairing state lives in memory only: run the UnlockAndPair command
- *   once per connection before any query. Persisting the noise config (privkey +
- *   device pubkeys) only skips the on-screen pairing confirmation on re-pair.
+ * - BitBox: pairing state lives in memory only — run the unlock command once
+ *   per connection before queries; persisting the noise config only skips the
+ *   on-screen confirmation. Ledger: stateless; the app must be open on the
+ *   device (no unlock needed).
+ * - Ledger replies must include the trailing SW1SW2 status word; the
+ *   interpreter parses it. BitBox replies are the HWW-ACK-stripped body.
  */
 #ifndef BHWI_H
 #define BHWI_H
@@ -34,17 +40,12 @@
 extern "C" {
 #endif
 
-/* Status codes. 0 is success; negative values are host-side errors; 100..199
- * are BitBox02 device errors (100 + protobuf error code). */
 #define BHWI_OK 0
 #define BHWI_ERR (-1)
 #define BHWI_ERR_INVALID_ARG (-2)
 #define BHWI_ERR_BAD_STATE (-3)
 #define BHWI_ERR_PANIC (-4)
-#define BHWI_ERR_NOT_PAIRED (-5)
-#define BHWI_ERR_PAIRING_REJECTED (-6)
-#define BHWI_ERR_DEVICE_USER_ABORT 104
-#define BHWI_ERR_DEVICE_INVALID_STATE 105
+#define BHWI_ERR_AUTH_REFUSED (-5) /* user rejected pairing / aborted on device */
 
 /* Message for the last non-zero status on this thread; NULL if none.
  * Valid until the next call into the library on the same thread. */
@@ -58,39 +59,42 @@ typedef struct bhwi_interp bhwi_interp_t;
 typedef struct bhwi_command bhwi_command_t;
 typedef struct bhwi_response bhwi_response_t;
 
-/* privkey32: NULL (a key is generated during the first handshake) or exactly
+/* ---- BitBox noise pairing state ----
+ * privkey32: NULL (a key is generated during the first handshake) or exactly
  * 32 bytes. pubkeys: n_pubkeys concatenated 32-byte device static pubkeys of
  * already-paired devices; may be NULL when n_pubkeys is 0. */
 bhwi_noise_t *bhwi_noise_new(const uint8_t *privkey32, const uint8_t *pubkeys,
                              size_t n_pubkeys);
 void bhwi_noise_free(bhwi_noise_t *noise);
-
-/* Snapshot the pairing data for persistence; call after a successful unlock. */
 int32_t bhwi_noise_get_privkey(const bhwi_noise_t *noise,
                                uint8_t out_privkey32[32],
                                int32_t *out_has_privkey);
 size_t bhwi_noise_pubkey_count(const bhwi_noise_t *noise);
 int32_t bhwi_noise_get_pubkey(const bhwi_noise_t *noise, size_t index,
                               uint8_t out32[32]);
-
 /* Returns 1 and sets *out (caller frees) if a pairing code was produced since
- * the last call, 0 otherwise. Poll after every bhwi_interp_exchange during the
- * unlock flow and display the code BEFORE sending the returned payload: the
- * device then waits for on-screen confirmation. */
+ * the last call, 0 otherwise. Poll after every exchange during the unlock
+ * flow and display the code BEFORE sending the returned payload. */
 int32_t bhwi_noise_take_pairing_code(bhwi_noise_t *noise, char **out);
 
-bhwi_command_t *bhwi_command_unlock_and_pair(void);
+/* ---- commands (device-generic bhwi::common::Command) ----
+ * network: 0 = bitcoin, 1 = testnet, 2 = signet, 3 = regtest. */
+bhwi_command_t *bhwi_command_unlock(int32_t network);
 bhwi_command_t *bhwi_command_get_version(void);
 bhwi_command_t *bhwi_command_get_master_fingerprint(void);
 /* keypath: derivation path such as "m/84'/0'/0'". Returns NULL and sets the
  * last error on a malformed path. */
 bhwi_command_t *bhwi_command_get_xpub(const char *keypath, int32_t display);
-bhwi_command_t *bhwi_command_restore_from_mnemonic(uint32_t timestamp,
-                                                   int32_t timezone_offset);
+/* BitBox-only: restore the simulator's fixed test mnemonic (Setup flow with
+ * SetupMode::RestoreFromMnemonic). On an already-seeded device the run fails
+ * with a message containing "wrong state". */
+bhwi_command_t *bhwi_command_bitbox_seed(uint32_t timestamp,
+                                         int32_t timezone_offset);
 void bhwi_command_free(bhwi_command_t *cmd);
 
-/* network: 0 = bitcoin, 1 = testnet, 2 = signet, 3 = regtest. */
-bhwi_interp_t *bhwi_interp_new(bhwi_noise_t *noise, int32_t network);
+/* ---- interpreters ---- */
+bhwi_interp_t *bhwi_interp_new_bitbox(bhwi_noise_t *noise, int32_t network);
+bhwi_interp_t *bhwi_interp_new_ledger(void);
 void bhwi_interp_free(bhwi_interp_t *interp);
 
 int32_t bhwi_interp_start(bhwi_interp_t *interp, bhwi_command_t *cmd,
@@ -104,6 +108,7 @@ int32_t bhwi_interp_exchange(bhwi_interp_t *interp, const uint8_t *data,
                              int32_t *out_encrypted, int32_t *out_done);
 int32_t bhwi_interp_end(bhwi_interp_t *interp, bhwi_response_t **out);
 
+/* ---- responses (bhwi::common::Response) ---- */
 #define BHWI_RESP_TASK_DONE 0
 #define BHWI_RESP_INFO 1
 #define BHWI_RESP_FINGERPRINT 2
@@ -114,8 +119,10 @@ int32_t bhwi_response_kind(const bhwi_response_t *response);
 int32_t bhwi_response_fingerprint_hex(const bhwi_response_t *response,
                                       char **out);
 int32_t bhwi_response_xpub(const bhwi_response_t *response, char **out);
+/* *out_firmware may be set to NULL when the device reports none;
+ * *out_initialized is -1 (unknown), 0 or 1. */
 int32_t bhwi_response_info(const bhwi_response_t *response, char **out_version,
-                           char **out_name, int32_t *out_initialized);
+                           char **out_firmware, int32_t *out_initialized);
 void bhwi_response_free(bhwi_response_t *response);
 
 #ifdef __cplusplus

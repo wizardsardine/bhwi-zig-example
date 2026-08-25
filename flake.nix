@@ -1,11 +1,17 @@
 {
   description = "bhwi sans-io demo: a Zig CLI drives bhwi's BitBox02 interpreter over C FFI";
 
-  inputs.nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
+  inputs = {
+    nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
+    # Speculos + the Ledger Bitcoin app are built by bhwi's flake; its `ledger`
+    # app is re-exported below rather than replicating that packaging here.
+    bhwi.url = "github:wizardsardine/bhwi";
+  };
 
   outputs = {
     self,
     nixpkgs,
+    bhwi,
   }: let
     systems = ["x86_64-linux" "aarch64-linux"];
     forAll = f: nixpkgs.lib.genAttrs systems (system: f nixpkgs.legacyPackages.${system});
@@ -46,6 +52,8 @@
     });
 
     apps = forSim (pkgs: {
+      ledger = bhwi.apps.${pkgs.system}.ledger;
+
       bitbox = {
         type = "app";
         program = nixpkgs.lib.getExe (pkgs.writeShellApplication {

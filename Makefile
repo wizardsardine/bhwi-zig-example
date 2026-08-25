@@ -16,5 +16,11 @@ e2e: cli
 	./cli/zig-out/bin/bhwi-zig --simulator xpub "m/84'/0'/0'"
 	./cli/zig-out/bin/bhwi-zig --simulator version
 
+# Requires speculos: `nix run .#ledger` (in another terminal).
+e2e-ledger: cli
+	./cli/zig-out/bin/bhwi-zig --speculos fingerprint
+	./cli/zig-out/bin/bhwi-zig --speculos xpub "m/44'/1'/0'"
+	./cli/zig-out/bin/bhwi-zig --speculos version
+
 clean:
 	rm -rf ffi/target cli/zig-out cli/.zig-cache

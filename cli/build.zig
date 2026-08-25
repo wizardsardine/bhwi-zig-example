@@ -28,13 +28,15 @@ pub fn build(b: *std.Build) void {
     if (b.args) |args| run_cmd.addArgs(args);
     run_step.dependOn(&run_cmd.step);
 
-    const u2f_tests = b.addTest(.{
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("src/u2f.zig"),
-            .target = target,
-            .optimize = optimize,
-        }),
-    });
     const test_step = b.step("test", "Run the framing unit tests");
-    test_step.dependOn(&b.addRunArtifact(u2f_tests).step);
+    for ([_][]const u8{ "src/u2f.zig", "src/ledger_hid.zig" }) |root| {
+        const tests = b.addTest(.{
+            .root_module = b.createModule(.{
+                .root_source_file = b.path(root),
+                .target = target,
+                .optimize = optimize,
+            }),
+        });
+        test_step.dependOn(&b.addRunArtifact(tests).step);
+    }
 }

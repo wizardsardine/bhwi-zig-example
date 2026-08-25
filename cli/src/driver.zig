@@ -1,36 +1,28 @@
 //! The sans-io driving loop — the point of this example. The interpreter is a
 //! pure state machine behind the FFI; this loop moves its payloads over
-//! whatever transport the CLI opened.
+//! whatever link the CLI opened, for whichever device.
 
 const std = @import("std");
 const ffi = @import("ffi.zig");
-const hww_mod = @import("hww.zig");
+const link_mod = @import("link.zig");
 
-pub const FfiError = error{
-    Ffi,
-    NotPaired,
-    PairingRejected,
-    UserAborted,
-    DeviceInvalidState,
-};
+pub const FfiError = error{ Ffi, AuthenticationRefused };
 
 pub fn check(status: i32) FfiError!void {
     if (status == ffi.OK) return;
     return switch (status) {
-        ffi.ERR_NOT_PAIRED => error.NotPaired,
-        ffi.ERR_PAIRING_REJECTED => error.PairingRejected,
-        ffi.ERR_DEVICE_USER_ABORT => error.UserAborted,
-        ffi.ERR_DEVICE_INVALID_STATE => error.DeviceInvalidState,
+        ffi.ERR_AUTH_REFUSED => error.AuthenticationRefused,
         else => error.Ffi,
     };
 }
 
 /// Drive one command to completion: start -> (send/receive/exchange)* -> end.
 /// Consumes both `cmd` and `interp` (the FFI contract for start/end).
+/// `noise` is the BitBox pairing state; pass null for stateless devices.
 pub fn runCommand(
     alloc: std.mem.Allocator,
-    hww: *hww_mod.Hww,
-    noise: *ffi.Noise,
+    dev: link_mod.Link,
+    noise: ?*ffi.Noise,
     interp: *ffi.Interp,
     cmd: *ffi.Command,
 ) !*ffi.Response {
@@ -45,7 +37,7 @@ pub fn runCommand(
     };
 
     while (true) {
-        const reply = hww.exchange(alloc, payload.?[0..len]) catch |err| {
+        const reply = dev.exchange(alloc, payload.?[0..len]) catch |err| {
             ffi.bhwi_bytes_free(payload, len);
             ffi.bhwi_interp_free(interp);
             return err;
@@ -67,10 +59,10 @@ pub fn runCommand(
             return err;
         };
 
-        // During a first-time pair the code becomes available right before the
-        // verification payload goes out; show it while the device waits for
-        // the user's on-screen confirmation.
-        maybePrintPairingCode(noise);
+        // During a first-time BitBox pair the code becomes available right
+        // before the verification payload goes out; show it while the device
+        // waits for the user's on-screen confirmation.
+        if (noise) |n| maybePrintPairingCode(n);
         if (done == 1) break;
     }
 

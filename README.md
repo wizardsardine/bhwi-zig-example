@@ -1,59 +1,66 @@
 # bhwi-zig-example
 
 A proof that [bhwi](https://github.com/wizardsardine/bhwi)'s sans-io design actually delivers on its promise:
-a **Zig** CLI talks to a BitBox02 while owning **all** of the IO, and reuses only
-the pure protocol logic from Rust through a small C FFI.
+a **Zig** CLI talks to hardware wallets while owning **all** of the IO, and
+reuses only the pure protocol logic from Rust through a small C FFI — one
+device-generic API (bhwi's **common interpreter**) for both **BitBox02** and
+**Ledger**.
 
 **The claim is demonstrated.** This CLI runs end-to-end against the official
 BitBox02 firmware simulator: it pairs (noise XX handshake, pairing code shown,
 config persisted so re-pairing is silent), seeds the device, and returns the
 master fingerprint `4c00739d` and an xpub at `m/84'/0'/0'` that match, byte for
 byte, the values derived host-side from the simulator's known seed — with every
-wire byte moved by Zig and every protocol byte produced by Rust.
+wire byte moved by Zig and every protocol byte produced by Rust. The same C API
+and the same Zig driving loop also drive a Ledger (speculos emulator or real
+hardware); only the wire framing underneath differs.
 
 ```
-        Zig (owns all IO)                 │        Rust (pure, no IO)
-                                          │
-  main.zig ── driving loop (driver.zig)   │   bhwi-ffi ── 24 C functions
-      │                                   │       │
-  hww.zig ──── HWW ack/retry protocol     │   BitBoxInterpreter
-      │                                   │   (start / exchange* / end)
-  u2f.zig ──── U2F-HID 64-byte framing    │       │
-      │                                   │   NoiseState (XX handshake,
-  hidraw.zig / transport.zig              │   pairing, encryption) + protobuf
-  (USB hidraw ─ or ─ TCP simulator)       │
-                                          │
-            (payload bytes, encrypted) ⇄ reply bytes
+             Zig (owns all IO)                 │      Rust (pure, no IO)
+                                               │
+  main.zig ──── driving loop (driver.zig)      │   bhwi-ffi — one C API
+                       │                       │        │
+              Link (per-device framing)        │   bhwi::common::{Command,
+              ┌────────┴─────────┐             │     Transmit, Response, Error}
+        BitBox02                Ledger         │        │
+   hww.zig  HWW retry    ledger_hid.zig or     │   BitBoxInterpreter (noise XX,
+   u2f.zig  U2F frames   speculos APDUs        │   pairing, protobuf)  — or —
+              │                  │             │   LedgerInterpreter (APDUs,
+   hidraw.zig / transport.zig (USB or TCP)     │   Merkle client commands)
+                                               │
+             (payload bytes, encrypted) ⇄ reply bytes
 ```
 
 The only thing crossing the boundary is bytes: the interpreter says "send this
-payload", the Zig side moves it over whatever wire it wants (raw `/dev/hidrawN`
-reports, or TCP to the firmware simulator — same frames), and feeds the reply
-back. The noise handshake, pairing-code computation, protobuf encoding and the
-multi-round command state machines all run unchanged in Rust; the U2F framing,
-the HWW retry protocol, timeouts, device discovery and pairing persistence are
-all Zig. No async runtime anywhere — the interpreter is synchronous and IO-free.
+payload", the Zig side moves it over whatever wire it wants, and feeds the
+reply back. The BitBox noise handshake, the Ledger Merkle/client-command
+protocol, protobuf/APDU encoding and the multi-round state machines all run
+unchanged in Rust; the U2F and Ledger-HID framings, the HWW retry protocol,
+device discovery and pairing persistence are all Zig. No async runtime
+anywhere — the interpreters are synchronous and IO-free.
 
 ## Layout
 
-- `ffi/` — Rust crate wrapping `bhwi::bitbox::BitBoxInterpreter` + `NoiseState`
-  as a `staticlib`. `include/bhwi.h` is the normative C contract (ownership,
-  error codes, the noise-outlives-interpreter rule).
+- `ffi/` — Rust crate wrapping bhwi's common interpreter surface as a
+  `staticlib`. `include/bhwi.h` is the normative C contract (ownership, error
+  codes, the noise-outlives-interpreter rule). Per-device constructors
+  (`bhwi_interp_new_bitbox` / `bhwi_interp_new_ledger`), everything else is
+  device-generic.
 - `cli/` — the Zig program. `src/ffi.zig` mirrors the header; everything else
-  is IO owned by Zig.
+  is IO owned by Zig (`link.zig` is the per-device framing seam).
 
 ## Build
 
 ```sh
 nix develop            # zig, cargo/rustc, gcc
 make cli               # cargo build --release (ffi) + zig build
-make test              # U2F framing unit tests
+make test              # U2F + Ledger-HID framing unit tests
 ```
 
-## Run against the firmware simulator
+## Run against the BitBox02 firmware simulator
 
-`nix run .#bitbox` starts the pinned BitBox02 firmware simulator (listens on
-`127.0.0.1:15423`, auto-confirms pairing). Then, in another terminal:
+`nix run .#bitbox` starts the pinned simulator (listens on `127.0.0.1:15423`,
+auto-confirms pairing). Then, in another terminal:
 
 ```sh
 make e2e
@@ -65,30 +72,53 @@ make e2e
 ./cli/zig-out/bin/bhwi-zig --simulator version       # v9.26.1 BitBox IHAR initialized=1
 ```
 
+## Run against the speculos Ledger emulator
+
+`nix run .#ledger` starts speculos with the Ledger Bitcoin app (re-exported
+from bhwi's flake, which builds both from source — expect a long first run).
+APDU port `127.0.0.1:9999`. Then, in another terminal:
+
+```sh
+make e2e-ledger
+# or by hand (the speculos app is testnet):
+./cli/zig-out/bin/bhwi-zig --speculos fingerprint    # f5acc2fd
+./cli/zig-out/bin/bhwi-zig --speculos xpub "m/44'/1'/0'"
+# tpubDCwYjpDhUdPGP5rS3wgNg13mTrrjBuG8V9VpWbyptX6TRPbNoZVXsoVUSkCjmQ8jJycjuDKBb9eataSymXakTTaGifxR6kmVsfFehH1ZgJT
+./cli/zig-out/bin/bhwi-zig --speculos version        # 2.4.1 Bitcoin Test
+```
+
+No pairing, no unlock: the Ledger interpreter is stateless — the app just has
+to be open on the device.
+
 ## Run against real hardware
 
 ```sh
-./cli/zig-out/bin/bhwi-zig fingerprint          # auto-scans /sys/class/hidraw
+./cli/zig-out/bin/bhwi-zig fingerprint               # auto-scans /sys/class/hidraw for either device
 ./cli/zig-out/bin/bhwi-zig --hidraw /dev/hidraw3 fingerprint
 ```
 
-On first pair the CLI prints the pairing code to confirm on the device screen,
-then persists the noise config to `$XDG_CONFIG_HOME/bhwi-zig-example/noise.conf`
-so later sessions skip the confirmation. Accessing `/dev/hidrawN` may need a
-udev rule such as:
+Discovery matches a BitBox02 (VID 03eb, vendor usage page 0xffff) or a Ledger
+(VID 2c97, usage page 0xffa0) and picks the wallet interface by report
+descriptor. On first BitBox pair the CLI prints the pairing code to confirm on
+the device, then persists the noise config to
+`$XDG_CONFIG_HOME/bhwi-zig-example/noise.conf` so later sessions skip the
+confirmation. Accessing `/dev/hidrawN` may need udev rules such as:
 
 ```
 SUBSYSTEM=="hidraw", ATTRS{idVendor}=="03eb", ATTRS{idProduct}=="2403", TAG+="uaccess"
+SUBSYSTEM=="hidraw", ATTRS{idVendor}=="2c97", TAG+="uaccess"
 ```
 
 ## FFI contract in one paragraph
 
-Single-threaded. The noise handle must outlive any interpreter created from it
-and must not be touched while one is alive (except polling the pairing code).
-`bhwi_interp_start` consumes the command, `bhwi_interp_end` consumes the
-interpreter, both even on error. Buffers returned via out-pointers are freed
-with `bhwi_bytes_free` / `bhwi_string_free`. Status codes: `0` ok, negatives
-are host errors (`-5` not paired, `-6` pairing rejected), `100 + n` are BitBox02
-device error codes (e.g. `105` invalid state, used to make `seed` idempotent).
-If linking the staticlib fails in your environment, switch `cli/build.zig` to
-link `ffi/target/release/libbhwi_ffi.so` instead (the cdylib is also built).
+Single-threaded. The noise handle (BitBox-only) must outlive any BitBox
+interpreter created from it and must not be touched while one is alive (except
+polling the pairing code). `bhwi_interp_start` consumes the command,
+`bhwi_interp_end` consumes the interpreter, both even on error. Buffers
+returned via out-pointers are freed with `bhwi_bytes_free` /
+`bhwi_string_free`. Status codes: `0` ok, `-5` authentication refused (pairing
+rejected / aborted on device), other negatives are host errors with a message
+in `bhwi_last_error()`. Ledger replies must keep their trailing SW1SW2 status
+word — the interpreter parses it. If linking the staticlib fails in your
+environment, switch `cli/build.zig` to link `ffi/target/release/libbhwi_ffi.so`
+instead (the cdylib is also built).

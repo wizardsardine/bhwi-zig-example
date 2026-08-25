@@ -8,6 +8,7 @@
 const std = @import("std");
 const u2f = @import("u2f.zig");
 const transport = @import("transport.zig");
+const link_mod = @import("link.zig");
 
 const req_new: u8 = 0x00;
 const req_retry: u8 = 0x01;
@@ -21,6 +22,15 @@ pub const Error = error{ DeviceBusy, DeviceNack, EmptyHwwResponse, UnexpectedHww
 pub const Hww = struct {
     t: transport.Transport,
     decoder: u2f.Decoder = .{},
+
+    pub fn link(self: *Hww) link_mod.Link {
+        return .{ .ctx = self, .exchangeFn = exchangeErased };
+    }
+
+    fn exchangeErased(ctx: *anyopaque, alloc: std.mem.Allocator, payload: []const u8) anyerror![]u8 {
+        const self: *Hww = @ptrCast(@alignCast(ctx));
+        return self.exchange(alloc, payload);
+    }
 
     /// One full protocol exchange: returns the ACK-stripped response body,
     /// allocated with `alloc` (may be empty).

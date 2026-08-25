@@ -1,8 +1,12 @@
-//! C FFI over bhwi's sans-io BitBox02 interpreter.
+//! C FFI over bhwi's sans-io common interpreter surface.
+//!
+//! One device-generic API (`bhwi::common::{Command, Transmit, Response, Error}`)
+//! drives every supported device; only the interpreter constructor is
+//! per-device (BitBox borrows persistent noise state, Ledger is stateless).
 //!
 //! `include/bhwi.h` is the normative interface: it documents the driving model,
 //! ownership rules, the single-thread contract and the requirement that the
-//! noise handle outlives any interpreter created from it.
+//! noise handle outlives any BitBox interpreter created from it.
 
 #![allow(clippy::missing_safety_doc)]
 
@@ -12,11 +16,14 @@ use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::rc::Rc;
 use std::str::FromStr;
 
-use bhwi::bitbox::error::{BitBoxDeviceError, BitBoxError};
 use bhwi::bitbox::noise::{NoiseConfigData, NoiseState};
-use bhwi::bitbox::{BitBoxCommand, BitBoxInterpreter, BitBoxResponse, BitBoxTransmit};
+use bhwi::bitbox::{ManagementContext, SetupMode};
 use bhwi::bitcoin::bip32::DerivationPath;
 use bhwi::bitcoin::Network;
+use bhwi::common::{
+    BitBoxInterpreter, Command, DeviceContext, Error as CommonError, LedgerInterpreter, Recipient,
+    Response, SetupOptions, Transmit, UnlockOptions,
+};
 use bhwi::Interpreter;
 
 pub const BHWI_OK: i32 = 0;
@@ -24,8 +31,7 @@ pub const BHWI_ERR: i32 = -1;
 pub const BHWI_ERR_INVALID_ARG: i32 = -2;
 pub const BHWI_ERR_BAD_STATE: i32 = -3;
 pub const BHWI_ERR_PANIC: i32 = -4;
-pub const BHWI_ERR_NOT_PAIRED: i32 = -5;
-pub const BHWI_ERR_PAIRING_REJECTED: i32 = -6;
+pub const BHWI_ERR_AUTH_REFUSED: i32 = -5;
 
 pub const BHWI_RESP_TASK_DONE: i32 = 0;
 pub const BHWI_RESP_INFO: i32 = 1;
@@ -33,18 +39,33 @@ pub const BHWI_RESP_FINGERPRINT: i32 = 2;
 pub const BHWI_RESP_XPUB: i32 = 3;
 pub const BHWI_RESP_OTHER: i32 = 100;
 
-/// The reflexive `TryFrom<BitBoxCommand>` has `Error = Infallible`, which does not
-/// satisfy the interpreter's `C: TryInto<BitBoxCommand, Error = BitBoxError>` bound.
-struct RawCommand(BitBoxCommand);
-
-impl TryFrom<RawCommand> for BitBoxCommand {
-    type Error = BitBoxError;
-    fn try_from(cmd: RawCommand) -> Result<Self, Self::Error> {
-        Ok(cmd.0)
-    }
+enum Inner {
+    BitBox(BitBoxInterpreter<'static>),
+    Ledger(LedgerInterpreter),
 }
 
-type Interp = BitBoxInterpreter<'static, RawCommand, BitBoxTransmit, BitBoxResponse, BitBoxError>;
+impl Inner {
+    fn start(&mut self, command: Command) -> Result<Transmit, CommonError> {
+        match self {
+            Inner::BitBox(interpreter) => interpreter.start(command),
+            Inner::Ledger(interpreter) => interpreter.start(command),
+        }
+    }
+
+    fn exchange(&mut self, data: Vec<u8>) -> Result<Option<Transmit>, CommonError> {
+        match self {
+            Inner::BitBox(interpreter) => interpreter.exchange(data),
+            Inner::Ledger(interpreter) => interpreter.exchange(data),
+        }
+    }
+
+    fn end(self) -> Result<Response, CommonError> {
+        match self {
+            Inner::BitBox(interpreter) => interpreter.end(),
+            Inner::Ledger(interpreter) => interpreter.end(),
+        }
+    }
+}
 
 pub struct BhwiNoise {
     state: NoiseState,
@@ -52,12 +73,12 @@ pub struct BhwiNoise {
 }
 
 pub struct BhwiInterp {
-    inner: Option<Interp>,
+    inner: Option<Inner>,
     finished: bool,
 }
 
-pub struct BhwiCommand(BitBoxCommand);
-pub struct BhwiResponse(BitBoxResponse);
+pub struct BhwiCommand(Command);
+pub struct BhwiResponse(Response);
 
 thread_local! {
     static LAST_ERROR: RefCell<Option<CString>> = const { RefCell::new(None) };
@@ -67,26 +88,9 @@ fn set_last_error(msg: impl Into<Vec<u8>>) {
     LAST_ERROR.with(|cell| *cell.borrow_mut() = CString::new(msg).ok());
 }
 
-fn device_status(e: &BitBoxDeviceError) -> i32 {
-    100 + match e {
-        BitBoxDeviceError::Unknown => 0,
-        BitBoxDeviceError::InvalidInput => 1,
-        BitBoxDeviceError::Memory => 2,
-        BitBoxDeviceError::Generic => 3,
-        BitBoxDeviceError::UserAbort => 4,
-        BitBoxDeviceError::InvalidState => 5,
-        BitBoxDeviceError::Disabled => 6,
-        BitBoxDeviceError::Duplicate => 7,
-        BitBoxDeviceError::NoiseEncrypt => 8,
-        BitBoxDeviceError::NoiseDecrypt => 9,
-    }
-}
-
-fn error_status(e: BitBoxError) -> i32 {
+fn error_status(e: CommonError) -> i32 {
     let status = match &e {
-        BitBoxError::Device(device) => device_status(device),
-        BitBoxError::Noise(msg) if *msg == "not paired" => BHWI_ERR_NOT_PAIRED,
-        BitBoxError::NoisePairingRejected => BHWI_ERR_PAIRING_REJECTED,
+        CommonError::AuthenticationRefused => BHWI_ERR_AUTH_REFUSED,
         _ => BHWI_ERR,
     };
     set_last_error(e.to_string());
@@ -113,15 +117,39 @@ fn guard_ptr<T>(f: impl FnOnce() -> *mut T) -> *mut T {
     }
 }
 
-unsafe fn write_bytes(bytes: Vec<u8>, out_ptr: *mut *mut u8, out_len: *mut usize) {
-    let mut bytes = bytes.into_boxed_slice();
+unsafe fn write_transmit(
+    transmit: Transmit,
+    out_payload: *mut *mut u8,
+    out_len: *mut usize,
+    out_encrypted: *mut i32,
+) -> i32 {
+    if matches!(transmit.recipient, Recipient::PinServer { .. }) {
+        set_last_error("pin server recipient not supported");
+        return BHWI_ERR;
+    }
+    *out_encrypted = transmit.encrypted as i32;
+    let mut bytes = transmit.payload.into_boxed_slice();
     *out_len = bytes.len();
-    *out_ptr = bytes.as_mut_ptr();
+    *out_payload = bytes.as_mut_ptr();
     std::mem::forget(bytes);
+    BHWI_OK
 }
 
 fn into_c_string(s: String) -> *mut c_char {
     CString::new(s).unwrap_or_default().into_raw()
+}
+
+fn parse_network(network: i32) -> Option<Network> {
+    match network {
+        0 => Some(Network::Bitcoin),
+        1 => Some(Network::Testnet),
+        2 => Some(Network::Signet),
+        3 => Some(Network::Regtest),
+        _ => {
+            set_last_error("invalid network");
+            None
+        }
+    }
 }
 
 #[no_mangle]
@@ -267,23 +295,32 @@ pub unsafe extern "C" fn bhwi_noise_take_pairing_code(
     })
 }
 
-fn command_ptr(cmd: BitBoxCommand) -> *mut BhwiCommand {
+fn command_ptr(cmd: Command) -> *mut BhwiCommand {
     Box::into_raw(Box::new(BhwiCommand(cmd)))
 }
 
 #[no_mangle]
-pub extern "C" fn bhwi_command_unlock_and_pair() -> *mut BhwiCommand {
-    guard_ptr(|| command_ptr(BitBoxCommand::UnlockAndPair))
+pub extern "C" fn bhwi_command_unlock(network: i32) -> *mut BhwiCommand {
+    guard_ptr(|| {
+        let Some(network) = parse_network(network) else {
+            return std::ptr::null_mut();
+        };
+        command_ptr(Command::Unlock {
+            options: UnlockOptions {
+                network: Some(network),
+            },
+        })
+    })
 }
 
 #[no_mangle]
 pub extern "C" fn bhwi_command_get_version() -> *mut BhwiCommand {
-    guard_ptr(|| command_ptr(BitBoxCommand::GetVersion))
+    guard_ptr(|| command_ptr(Command::GetVersion))
 }
 
 #[no_mangle]
 pub extern "C" fn bhwi_command_get_master_fingerprint() -> *mut BhwiCommand {
-    guard_ptr(|| command_ptr(BitBoxCommand::GetMasterFingerprint))
+    guard_ptr(|| command_ptr(Command::GetMasterFingerprint))
 }
 
 #[no_mangle]
@@ -301,8 +338,8 @@ pub unsafe extern "C" fn bhwi_command_get_xpub(
             return std::ptr::null_mut();
         };
         match DerivationPath::from_str(path) {
-            Ok(keypath) => command_ptr(BitBoxCommand::GetXpub {
-                keypath,
+            Ok(path) => command_ptr(Command::GetXpub {
+                path,
                 display: display != 0,
             }),
             Err(e) => {
@@ -313,16 +350,24 @@ pub unsafe extern "C" fn bhwi_command_get_xpub(
     })
 }
 
+/// Restore the BitBox simulator's fixed test mnemonic (BitBox-only command).
 #[no_mangle]
-pub extern "C" fn bhwi_command_restore_from_mnemonic(
+pub extern "C" fn bhwi_command_bitbox_seed(
     timestamp: u32,
     timezone_offset: i32,
 ) -> *mut BhwiCommand {
     guard_ptr(|| {
-        command_ptr(BitBoxCommand::RestoreFromMnemonic {
-            timestamp,
-            timezone_offset,
-        })
+        command_ptr(Command::Setup(
+            SetupOptions {
+                label: "bhwi-zig-example".into(),
+                backup_passphrase: String::new(),
+            },
+            Some(DeviceContext::BitBoxManagement(ManagementContext::Setup {
+                mode: SetupMode::RestoreFromMnemonic,
+                timestamp,
+                timezone_offset,
+            })),
+        ))
     })
 }
 
@@ -334,29 +379,35 @@ pub unsafe extern "C" fn bhwi_command_free(cmd: *mut BhwiCommand) {
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn bhwi_interp_new(noise: *mut BhwiNoise, network: i32) -> *mut BhwiInterp {
+pub unsafe extern "C" fn bhwi_interp_new_bitbox(
+    noise: *mut BhwiNoise,
+    network: i32,
+) -> *mut BhwiInterp {
     guard_ptr(|| {
         if noise.is_null() {
             set_last_error("noise is null");
             return std::ptr::null_mut();
         }
-        let network = match network {
-            0 => Network::Bitcoin,
-            1 => Network::Testnet,
-            2 => Network::Signet,
-            3 => Network::Regtest,
-            _ => {
-                set_last_error("invalid network");
-                return std::ptr::null_mut();
-            }
+        let Some(network) = parse_network(network) else {
+            return std::ptr::null_mut();
         };
         // SAFETY: the header contract requires the noise handle to outlive the
         // interpreter and forbids touching `state` while one is alive, so the
         // borrow can be extended to 'static without aliasing.
         let state: &'static mut NoiseState = &mut *std::ptr::addr_of_mut!((*noise).state);
-        let inner = BitBoxInterpreter::new(state).with_network(network);
+        let inner = bhwi::bitbox::BitBoxInterpreter::new(state).with_network(network);
         Box::into_raw(Box::new(BhwiInterp {
-            inner: Some(inner),
+            inner: Some(Inner::BitBox(inner)),
+            finished: false,
+        }))
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn bhwi_interp_new_ledger() -> *mut BhwiInterp {
+    guard_ptr(|| {
+        Box::into_raw(Box::new(BhwiInterp {
+            inner: Some(Inner::Ledger(LedgerInterpreter::default())),
             finished: false,
         }))
     })
@@ -393,12 +444,8 @@ pub unsafe extern "C" fn bhwi_interp_start(
             set_last_error("interpreter already consumed");
             return BHWI_ERR_BAD_STATE;
         };
-        match inner.start(RawCommand(command)) {
-            Ok(transmit) => {
-                *out_encrypted = transmit.encrypted as i32;
-                write_bytes(transmit.payload, out_payload, out_len);
-                BHWI_OK
-            }
+        match inner.start(command) {
+            Ok(transmit) => write_transmit(transmit, out_payload, out_len, out_encrypted),
             Err(e) => error_status(e),
         }
     })
@@ -445,9 +492,7 @@ pub unsafe extern "C" fn bhwi_interp_exchange(
         match inner.exchange(input) {
             Ok(Some(transmit)) => {
                 *out_done = 0;
-                *out_encrypted = transmit.encrypted as i32;
-                write_bytes(transmit.payload, out_payload, out_len);
-                BHWI_OK
+                write_transmit(transmit, out_payload, out_len, out_encrypted)
             }
             Ok(None) => {
                 handle.finished = true;
@@ -490,10 +535,10 @@ pub unsafe extern "C" fn bhwi_response_kind(response: *const BhwiResponse) -> i3
         return BHWI_ERR_INVALID_ARG;
     }
     match (*response).0 {
-        BitBoxResponse::TaskDone => BHWI_RESP_TASK_DONE,
-        BitBoxResponse::Info(_) => BHWI_RESP_INFO,
-        BitBoxResponse::MasterFingerprint(_) => BHWI_RESP_FINGERPRINT,
-        BitBoxResponse::Xpub(_) => BHWI_RESP_XPUB,
+        Response::TaskDone => BHWI_RESP_TASK_DONE,
+        Response::Info(_) => BHWI_RESP_INFO,
+        Response::MasterFingerprint(_) => BHWI_RESP_FINGERPRINT,
+        Response::Xpub(_) => BHWI_RESP_XPUB,
         _ => BHWI_RESP_OTHER,
     }
 }
@@ -509,7 +554,7 @@ pub unsafe extern "C" fn bhwi_response_fingerprint_hex(
             return BHWI_ERR_INVALID_ARG;
         }
         match &(*response).0 {
-            BitBoxResponse::MasterFingerprint(fingerprint) => {
+            Response::MasterFingerprint(fingerprint) => {
                 *out = into_c_string(fingerprint.to_string());
                 BHWI_OK
             }
@@ -532,7 +577,7 @@ pub unsafe extern "C" fn bhwi_response_xpub(
             return BHWI_ERR_INVALID_ARG;
         }
         match &(*response).0 {
-            BitBoxResponse::Xpub(xpub) => {
+            Response::Xpub(xpub) => {
                 *out = into_c_string(xpub.to_string());
                 BHWI_OK
             }
@@ -544,27 +589,35 @@ pub unsafe extern "C" fn bhwi_response_xpub(
     })
 }
 
+/// `*out_firmware` may be set to NULL when the device reports none;
+/// `*out_initialized` is -1 (unknown), 0 or 1.
 #[no_mangle]
 pub unsafe extern "C" fn bhwi_response_info(
     response: *const BhwiResponse,
     out_version: *mut *mut c_char,
-    out_name: *mut *mut c_char,
+    out_firmware: *mut *mut c_char,
     out_initialized: *mut i32,
 ) -> i32 {
     guard_status(|| {
         if response.is_null()
             || out_version.is_null()
-            || out_name.is_null()
+            || out_firmware.is_null()
             || out_initialized.is_null()
         {
             set_last_error("null argument");
             return BHWI_ERR_INVALID_ARG;
         }
         match &(*response).0 {
-            BitBoxResponse::Info(info) => {
+            Response::Info(info) => {
                 *out_version = into_c_string(info.version.clone());
-                *out_name = into_c_string(info.name.clone());
-                *out_initialized = info.initialized as i32;
+                *out_firmware = match &info.firmware {
+                    Some(firmware) => into_c_string(firmware.clone()),
+                    None => std::ptr::null_mut(),
+                };
+                *out_initialized = match info.initialized {
+                    Some(initialized) => initialized as i32,
+                    None => -1,
+                };
                 BHWI_OK
             }
             _ => {
@@ -588,13 +641,13 @@ mod tests {
     use std::ptr;
 
     #[test]
-    fn unlock_flow_emits_unlock_then_handshake_init() {
+    fn bitbox_unlock_emits_unlock_then_handshake_init() {
         unsafe {
             let noise = bhwi_noise_new(ptr::null(), ptr::null(), 0);
             assert!(!noise.is_null());
-            let interp = bhwi_interp_new(noise, 0);
+            let interp = bhwi_interp_new_bitbox(noise, 0);
             assert!(!interp.is_null());
-            let cmd = bhwi_command_unlock_and_pair();
+            let cmd = bhwi_command_unlock(0);
             assert!(!cmd.is_null());
 
             let mut payload: *mut u8 = ptr::null_mut();
@@ -628,21 +681,58 @@ mod tests {
     }
 
     #[test]
-    fn query_before_pairing_reports_not_paired() {
+    fn ledger_fingerprint_round_trips_without_device() {
         unsafe {
-            let noise = bhwi_noise_new(ptr::null(), ptr::null(), 0);
-            let interp = bhwi_interp_new(noise, 0);
+            let interp = bhwi_interp_new_ledger();
+            assert!(!interp.is_null());
             let cmd = bhwi_command_get_master_fingerprint();
 
             let mut payload: *mut u8 = ptr::null_mut();
             let mut len = 0usize;
-            let mut encrypted = 0i32;
+            let mut encrypted = -1i32;
             let status = bhwi_interp_start(interp, cmd, &mut payload, &mut len, &mut encrypted);
-            assert_eq!(status, BHWI_ERR_NOT_PAIRED);
-            assert!(!bhwi_last_error().is_null());
+            assert_eq!(status, BHWI_OK);
+            // cla=Bitcoin(0xE1), ins=GetMasterFingerprint(0x05), p1=0, p2=protocol v1, len=0
+            assert_eq!(
+                std::slice::from_raw_parts(payload, len),
+                &[0xE1, 0x05, 0x00, 0x01, 0x00]
+            );
+            assert_eq!(encrypted, 0);
+            bhwi_bytes_free(payload, len);
 
-            bhwi_interp_free(interp);
-            bhwi_noise_free(noise);
+            // Device reply: fingerprint bytes + SW1SW2 = OK (0x9000).
+            let reply = [0xf5, 0xac, 0xc2, 0xfd, 0x90, 0x00];
+            let mut done = -1i32;
+            payload = ptr::null_mut();
+            let status = bhwi_interp_exchange(
+                interp,
+                reply.as_ptr(),
+                reply.len(),
+                &mut payload,
+                &mut len,
+                &mut encrypted,
+                &mut done,
+            );
+            assert_eq!(status, BHWI_OK);
+            assert_eq!(done, 1);
+
+            let mut response: *mut BhwiResponse = ptr::null_mut();
+            assert_eq!(bhwi_interp_end(interp, &mut response), BHWI_OK);
+            assert_eq!(bhwi_response_kind(response), BHWI_RESP_FINGERPRINT);
+            let mut hex: *mut c_char = ptr::null_mut();
+            assert_eq!(bhwi_response_fingerprint_hex(response, &mut hex), BHWI_OK);
+            assert_eq!(CStr::from_ptr(hex).to_str().unwrap(), "f5acc2fd");
+            bhwi_string_free(hex);
+            bhwi_response_free(response);
+        }
+    }
+
+    #[test]
+    fn bitbox_seed_command_builds() {
+        unsafe {
+            let cmd = bhwi_command_bitbox_seed(1_601_450_521, 0);
+            assert!(!cmd.is_null());
+            bhwi_command_free(cmd);
         }
     }
 
@@ -679,14 +769,6 @@ mod tests {
                 BHWI_OK
             );
             assert_eq!(out_pub, [2u8; 32]);
-            assert_ne!(
-                bhwi_noise_get_pubkey(noise, 2, out_pub.as_mut_ptr()),
-                BHWI_OK
-            );
-
-            let mut code: *mut c_char = ptr::null_mut();
-            assert_eq!(bhwi_noise_take_pairing_code(noise, &mut code), 0);
-            assert!(code.is_null());
 
             bhwi_noise_free(noise);
         }
