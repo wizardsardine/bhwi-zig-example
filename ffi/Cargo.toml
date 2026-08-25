@@ -1,0 +1,17 @@
+[workspace]
+
+[package]
+name = "bhwi-ffi"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[lib]
+crate-type = ["staticlib", "cdylib"]
+
+[dependencies]
+bhwi = { git = "https://github.com/wizardsardine/bhwi" }
+
+# abort keeps the staticlib free of unwinder symbols so Zig only has to link libc
+[profile.release]
+panic = "abort"

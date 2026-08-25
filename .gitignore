@@ -1,0 +1,3 @@
+/ffi/target/
+/cli/zig-out/
+/cli/.zig-cache/
