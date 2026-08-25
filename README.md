@@ -2,7 +2,7 @@
 
 A proof that [bhwi](https://github.com/wizardsardine/bhwi)'s sans-io design actually delivers on its promise:
 a **Zig** CLI talks to hardware wallets while owning **all** of the IO, and
-reuses only the pure protocol logic from Rust through a small C FFI — one
+reuses only the pure protocol logic from Rust through a small C FFI: one
 device-generic API (bhwi's **common interpreter**) for both **BitBox02** and
 **Ledger**.
 
@@ -10,7 +10,7 @@ device-generic API (bhwi's **common interpreter**) for both **BitBox02** and
 BitBox02 firmware simulator: it pairs (noise XX handshake, pairing code shown,
 config persisted so re-pairing is silent), seeds the device, and returns the
 master fingerprint `4c00739d` and an xpub at `m/84'/0'/0'` that match, byte for
-byte, the values derived host-side from the simulator's known seed — with every
+byte, the values derived host-side from the simulator's known seed, with every
 wire byte moved by Zig and every protocol byte produced by Rust. The same C API
 and the same Zig driving loop also drive a Ledger (speculos emulator or real
 hardware); only the wire framing underneath differs.
@@ -18,13 +18,13 @@ hardware); only the wire framing underneath differs.
 ```
              Zig (owns all IO)                 │      Rust (pure, no IO)
                                                │
-  main.zig ──── driving loop (driver.zig)      │   bhwi-ffi — one C API
+  main.zig ──── driving loop (driver.zig)      │   bhwi-ffi: one C API
                        │                       │        │
               Link (per-device framing)        │   bhwi::common::{Command,
               ┌────────┴─────────┐             │     Transmit, Response, Error}
         BitBox02                Ledger         │        │
    hww.zig  HWW retry    ledger_hid.zig or     │   BitBoxInterpreter (noise XX,
-   u2f.zig  U2F frames   speculos APDUs        │   pairing, protobuf)  — or —
+   u2f.zig  U2F frames   speculos APDUs        │   pairing, protobuf)   or
               │                  │             │   LedgerInterpreter (APDUs,
    hidraw.zig / transport.zig (USB or TCP)     │   Merkle client commands)
                                                │
@@ -37,16 +37,26 @@ reply back. The BitBox noise handshake, the Ledger Merkle/client-command
 protocol, protobuf/APDU encoding and the multi-round state machines all run
 unchanged in Rust; the U2F and Ledger-HID framings, the HWW retry protocol,
 device discovery and pairing persistence are all Zig. No async runtime
-anywhere — the interpreters are synchronous and IO-free.
+anywhere: the interpreters are synchronous and IO-free.
+
+This matters because Zig has its own opinionated concept of IO: since 0.15,
+[`std.Io` is an explicit interface passed as a parameter](https://andrewkelley.me/post/zig-new-async-io-text-version.html),
+letting the application choose the implementation (blocking, thread pool,
+io_uring, green threads) without the library caring. A protocol library that
+did its own IO, or dragged in a foreign async runtime, would fight that
+model. Because bhwi is sans-io, this CLI plugs the interpreters straight into
+Zig's native `std.Io` handling (TCP connections, file access and device IO all
+go through the `Io` instance provided to `main`), and the same would hold for
+any other host language with its own IO story.
 
 ## Layout
 
-- `ffi/` — Rust crate wrapping bhwi's common interpreter surface as a
+- `ffi/`: Rust crate wrapping bhwi's common interpreter surface as a
   `staticlib`. `include/bhwi.h` is the normative C contract (ownership, error
   codes, the noise-outlives-interpreter rule). Per-device constructors
   (`bhwi_interp_new_bitbox` / `bhwi_interp_new_ledger`), everything else is
   device-generic.
-- `cli/` — the Zig program. `src/ffi.zig` mirrors the header; everything else
+- `cli/`: the Zig program. `src/ffi.zig` mirrors the header; everything else
   is IO owned by Zig (`link.zig` is the per-device framing seam).
 
 ## Build
@@ -75,7 +85,7 @@ make e2e
 ## Run against the speculos Ledger emulator
 
 `nix run .#ledger` starts speculos with the Ledger Bitcoin app (re-exported
-from bhwi's flake, which builds both from source — expect a long first run).
+from bhwi's flake, which builds both from source; expect a long first run).
 APDU port `127.0.0.1:9999`. Then, in another terminal:
 
 ```sh
@@ -87,7 +97,7 @@ make e2e-ledger
 ./cli/zig-out/bin/bhwi-zig --speculos version        # 2.4.1 Bitcoin Test
 ```
 
-No pairing, no unlock: the Ledger interpreter is stateless — the app just has
+No pairing, no unlock: the Ledger interpreter is stateless; the app just has
 to be open on the device.
 
 ## Run against real hardware
@@ -119,6 +129,6 @@ returned via out-pointers are freed with `bhwi_bytes_free` /
 `bhwi_string_free`. Status codes: `0` ok, `-5` authentication refused (pairing
 rejected / aborted on device), other negatives are host errors with a message
 in `bhwi_last_error()`. Ledger replies must keep their trailing SW1SW2 status
-word — the interpreter parses it. If linking the staticlib fails in your
+word; the interpreter parses it. If linking the staticlib fails in your
 environment, switch `cli/build.zig` to link `ffi/target/release/libbhwi_ffi.so`
 instead (the cdylib is also built).
