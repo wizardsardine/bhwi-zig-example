@@ -46,6 +46,7 @@ pub extern fn bhwi_command_free(cmd: ?*Command) void;
 
 pub extern fn bhwi_interp_new_bitbox(noise: *Noise, network: i32) ?*Interp;
 pub extern fn bhwi_interp_new_ledger() ?*Interp;
+pub extern fn bhwi_interp_new_jade(network: i32) ?*Interp;
 pub extern fn bhwi_interp_free(interp: ?*Interp) void;
 pub extern fn bhwi_interp_start(
     interp: *Interp,
@@ -53,6 +54,7 @@ pub extern fn bhwi_interp_start(
     out_payload: *?[*]u8,
     out_len: *usize,
     out_encrypted: *i32,
+    out_pinserver_url: *?[*:0]u8,
 ) i32;
 pub extern fn bhwi_interp_exchange(
     interp: *Interp,
@@ -61,6 +63,7 @@ pub extern fn bhwi_interp_exchange(
     out_payload: *?[*]u8,
     out_len: *usize,
     out_encrypted: *i32,
+    out_pinserver_url: *?[*:0]u8,
     out_done: *i32,
 ) i32;
 pub extern fn bhwi_interp_end(interp: *Interp, out: *?*Response) i32;

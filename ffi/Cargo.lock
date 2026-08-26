@@ -97,6 +97,7 @@ name = "bhwi-ffi"
 version = "0.1.0"
 dependencies = [
  "bhwi",
+ "serde_cbor",
 ]
 
 [[package]]

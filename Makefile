@@ -22,5 +22,12 @@ e2e-ledger: cli
 	./cli/zig-out/bin/bhwi-zig --speculos xpub "m/44'/1'/0'"
 	./cli/zig-out/bin/bhwi-zig --speculos version
 
+# Requires the Jade QEMU emulator, seeded: `nix run .#jade`, then
+# `nix run .#jade-init` (and `nix run .#jade-pinserver` if the device is locked).
+e2e-jade: cli
+	./cli/zig-out/bin/bhwi-zig --jade --network testnet fingerprint
+	./cli/zig-out/bin/bhwi-zig --jade --network testnet xpub "m/44'/1'/0'"
+	./cli/zig-out/bin/bhwi-zig --jade --network testnet version
+
 clean:
 	rm -rf ffi/target cli/zig-out cli/.zig-cache

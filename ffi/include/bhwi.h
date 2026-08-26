@@ -1,18 +1,25 @@
 /* C interface over bhwi's sans-io common interpreter surface.
  *
- * One device-generic API drives every supported device (BitBox02, Ledger);
- * only the interpreter constructor is per-device. The library contains NO IO:
- * the caller owns the transport (USB HID, TCP, ...), the per-device wire
- * framing (U2F-HID + HWW retry for BitBox, Ledger-HID or speculos TCP for
- * Ledger), and the driving loop. What crosses this interface is only
- * `(payload bytes, encrypted flag)` out and reply bytes in.
+ * One device-generic API drives every supported device (BitBox02, Ledger,
+ * Jade); only the interpreter constructor is per-device. The library contains
+ * NO IO: the caller owns the transport (USB HID, TCP, serial, ...), the
+ * per-device wire framing (U2F-HID + HWW retry for BitBox, Ledger-HID or
+ * speculos TCP for Ledger, raw CBOR-RPC for Jade), and the driving loop. What
+ * crosses this interface is only `(payload bytes, recipient, encrypted flag)`
+ * out and reply bytes in.
  *
  * Driving model, per logical command:
  *   1. interp = bhwi_interp_new_bitbox(noise, network)  |  bhwi_interp_new_ledger()
+ *              | bhwi_interp_new_jade(network)
  *   2. bhwi_interp_start(interp, cmd, ...)   -> first payload to send
  *   3. send payload, read the device reply, feed it to
  *      bhwi_interp_exchange(...)             -> next payload, or done = 1
  *   4. repeat 3 until done, then bhwi_interp_end(interp, &response)
+ *
+ * Recipient: when *out_pinserver_url is set (Jade unlock flow), the payload is
+ * NOT for the device — POST it as application/json to that URL and feed the
+ * HTTP response body to the next bhwi_interp_exchange. NULL means the payload
+ * goes to the device as usual. Free the URL with bhwi_string_free.
  *
  * Contract:
  * - Single-threaded use only. `bhwi_last_error()` is thread-local.
@@ -26,9 +33,12 @@
  * - BitBox: pairing state lives in memory only — run the unlock command once
  *   per connection before queries; persisting the noise config only skips the
  *   on-screen confirmation. Ledger: stateless; the app must be open on the
- *   device (no unlock needed).
+ *   device (no unlock needed). Jade: stateless here, but the device itself
+ *   must be authenticated — run the unlock command first; on a locked device
+ *   it walks the PIN-server handshake (see the recipient rule above).
  * - Ledger replies must include the trailing SW1SW2 status word; the
  *   interpreter parses it. BitBox replies are the HWW-ACK-stripped body.
+ *   Jade replies are one complete CBOR message.
  */
 #ifndef BHWI_H
 #define BHWI_H
@@ -95,17 +105,21 @@ void bhwi_command_free(bhwi_command_t *cmd);
 /* ---- interpreters ---- */
 bhwi_interp_t *bhwi_interp_new_bitbox(bhwi_noise_t *noise, int32_t network);
 bhwi_interp_t *bhwi_interp_new_ledger(void);
+bhwi_interp_t *bhwi_interp_new_jade(int32_t network);
 void bhwi_interp_free(bhwi_interp_t *interp);
 
+/* *out_pinserver_url is NULL (send to the device) or the PIN-server URL for
+ * this payload (see the recipient rule at the top; caller frees). */
 int32_t bhwi_interp_start(bhwi_interp_t *interp, bhwi_command_t *cmd,
                           uint8_t **out_payload, size_t *out_len,
-                          int32_t *out_encrypted);
+                          int32_t *out_encrypted, char **out_pinserver_url);
 /* data may be NULL when len is 0 (an ACK with an empty body). On success:
  * *out_done == 0 -> send *out_payload and call exchange again;
  * *out_done == 1 -> the machine finished, call bhwi_interp_end. */
 int32_t bhwi_interp_exchange(bhwi_interp_t *interp, const uint8_t *data,
                              size_t len, uint8_t **out_payload, size_t *out_len,
-                             int32_t *out_encrypted, int32_t *out_done);
+                             int32_t *out_encrypted, char **out_pinserver_url,
+                             int32_t *out_done);
 int32_t bhwi_interp_end(bhwi_interp_t *interp, bhwi_response_t **out);
 
 /* ---- responses (bhwi::common::Response) ---- */

@@ -2,7 +2,8 @@
 //!
 //! One device-generic API (`bhwi::common::{Command, Transmit, Response, Error}`)
 //! drives every supported device; only the interpreter constructor is
-//! per-device (BitBox borrows persistent noise state, Ledger is stateless).
+//! per-device (BitBox borrows persistent noise state, Ledger and Jade are
+//! stateless).
 //!
 //! `include/bhwi.h` is the normative interface: it documents the driving model,
 //! ownership rules, the single-thread contract and the requirement that the
@@ -21,8 +22,8 @@ use bhwi::bitbox::{ManagementContext, SetupMode};
 use bhwi::bitcoin::bip32::DerivationPath;
 use bhwi::bitcoin::Network;
 use bhwi::common::{
-    BitBoxInterpreter, Command, DeviceContext, Error as CommonError, LedgerInterpreter, Recipient,
-    Response, SetupOptions, Transmit, UnlockOptions,
+    BitBoxInterpreter, Command, DeviceContext, Error as CommonError, JadeInterpreter,
+    LedgerInterpreter, Recipient, Response, SetupOptions, Transmit, UnlockOptions,
 };
 use bhwi::Interpreter;
 
@@ -42,6 +43,7 @@ pub const BHWI_RESP_OTHER: i32 = 100;
 enum Inner {
     BitBox(BitBoxInterpreter<'static>),
     Ledger(LedgerInterpreter),
+    Jade(JadeInterpreter),
 }
 
 impl Inner {
@@ -49,6 +51,7 @@ impl Inner {
         match self {
             Inner::BitBox(interpreter) => interpreter.start(command),
             Inner::Ledger(interpreter) => interpreter.start(command),
+            Inner::Jade(interpreter) => interpreter.start(command),
         }
     }
 
@@ -56,6 +59,7 @@ impl Inner {
         match self {
             Inner::BitBox(interpreter) => interpreter.exchange(data),
             Inner::Ledger(interpreter) => interpreter.exchange(data),
+            Inner::Jade(interpreter) => interpreter.exchange(data),
         }
     }
 
@@ -63,6 +67,7 @@ impl Inner {
         match self {
             Inner::BitBox(interpreter) => interpreter.end(),
             Inner::Ledger(interpreter) => interpreter.end(),
+            Inner::Jade(interpreter) => interpreter.end(),
         }
     }
 }
@@ -122,11 +127,12 @@ unsafe fn write_transmit(
     out_payload: *mut *mut u8,
     out_len: *mut usize,
     out_encrypted: *mut i32,
+    out_pinserver_url: *mut *mut c_char,
 ) -> i32 {
-    if matches!(transmit.recipient, Recipient::PinServer { .. }) {
-        set_last_error("pin server recipient not supported");
-        return BHWI_ERR;
-    }
+    *out_pinserver_url = match transmit.recipient {
+        Recipient::Device => std::ptr::null_mut(),
+        Recipient::PinServer { url } => into_c_string(url),
+    };
     *out_encrypted = transmit.encrypted as i32;
     let mut bytes = transmit.payload.into_boxed_slice();
     *out_len = bytes.len();
@@ -414,6 +420,20 @@ pub extern "C" fn bhwi_interp_new_ledger() -> *mut BhwiInterp {
 }
 
 #[no_mangle]
+pub extern "C" fn bhwi_interp_new_jade(network: i32) -> *mut BhwiInterp {
+    guard_ptr(|| {
+        let Some(network) = parse_network(network) else {
+            return std::ptr::null_mut();
+        };
+        let inner = JadeInterpreter::default().with_network(network);
+        Box::into_raw(Box::new(BhwiInterp {
+            inner: Some(Inner::Jade(inner)),
+            finished: false,
+        }))
+    })
+}
+
+#[no_mangle]
 pub unsafe extern "C" fn bhwi_interp_free(interp: *mut BhwiInterp) {
     if !interp.is_null() {
         drop(Box::from_raw(interp));
@@ -427,6 +447,7 @@ pub unsafe extern "C" fn bhwi_interp_start(
     out_payload: *mut *mut u8,
     out_len: *mut usize,
     out_encrypted: *mut i32,
+    out_pinserver_url: *mut *mut c_char,
 ) -> i32 {
     guard_status(|| {
         if interp.is_null()
@@ -434,6 +455,7 @@ pub unsafe extern "C" fn bhwi_interp_start(
             || out_payload.is_null()
             || out_len.is_null()
             || out_encrypted.is_null()
+            || out_pinserver_url.is_null()
         {
             set_last_error("null argument");
             return BHWI_ERR_INVALID_ARG;
@@ -445,7 +467,13 @@ pub unsafe extern "C" fn bhwi_interp_start(
             return BHWI_ERR_BAD_STATE;
         };
         match inner.start(command) {
-            Ok(transmit) => write_transmit(transmit, out_payload, out_len, out_encrypted),
+            Ok(transmit) => write_transmit(
+                transmit,
+                out_payload,
+                out_len,
+                out_encrypted,
+                out_pinserver_url,
+            ),
             Err(e) => error_status(e),
         }
     })
@@ -459,6 +487,7 @@ pub unsafe extern "C" fn bhwi_interp_exchange(
     out_payload: *mut *mut u8,
     out_len: *mut usize,
     out_encrypted: *mut i32,
+    out_pinserver_url: *mut *mut c_char,
     out_done: *mut i32,
 ) -> i32 {
     guard_status(|| {
@@ -466,6 +495,7 @@ pub unsafe extern "C" fn bhwi_interp_exchange(
             || out_payload.is_null()
             || out_len.is_null()
             || out_encrypted.is_null()
+            || out_pinserver_url.is_null()
             || out_done.is_null()
         {
             set_last_error("null argument");
@@ -492,7 +522,13 @@ pub unsafe extern "C" fn bhwi_interp_exchange(
         match inner.exchange(input) {
             Ok(Some(transmit)) => {
                 *out_done = 0;
-                write_transmit(transmit, out_payload, out_len, out_encrypted)
+                write_transmit(
+                    transmit,
+                    out_payload,
+                    out_len,
+                    out_encrypted,
+                    out_pinserver_url,
+                )
             }
             Ok(None) => {
                 handle.finished = true;
@@ -653,10 +689,19 @@ mod tests {
             let mut payload: *mut u8 = ptr::null_mut();
             let mut len = 0usize;
             let mut encrypted = -1i32;
-            let status = bhwi_interp_start(interp, cmd, &mut payload, &mut len, &mut encrypted);
+            let mut pinserver_url: *mut c_char = ptr::null_mut();
+            let status = bhwi_interp_start(
+                interp,
+                cmd,
+                &mut payload,
+                &mut len,
+                &mut encrypted,
+                &mut pinserver_url,
+            );
             assert_eq!(status, BHWI_OK);
             assert_eq!(std::slice::from_raw_parts(payload, len), b"u");
             assert_eq!(encrypted, 0);
+            assert!(pinserver_url.is_null());
             bhwi_bytes_free(payload, len);
 
             let mut done = -1i32;
@@ -668,6 +713,7 @@ mod tests {
                 &mut payload,
                 &mut len,
                 &mut encrypted,
+                &mut pinserver_url,
                 &mut done,
             );
             assert_eq!(status, BHWI_OK);
@@ -690,7 +736,15 @@ mod tests {
             let mut payload: *mut u8 = ptr::null_mut();
             let mut len = 0usize;
             let mut encrypted = -1i32;
-            let status = bhwi_interp_start(interp, cmd, &mut payload, &mut len, &mut encrypted);
+            let mut pinserver_url: *mut c_char = ptr::null_mut();
+            let status = bhwi_interp_start(
+                interp,
+                cmd,
+                &mut payload,
+                &mut len,
+                &mut encrypted,
+                &mut pinserver_url,
+            );
             assert_eq!(status, BHWI_OK);
             // cla=Bitcoin(0xE1), ins=GetMasterFingerprint(0x05), p1=0, p2=protocol v1, len=0
             assert_eq!(
@@ -711,6 +765,7 @@ mod tests {
                 &mut payload,
                 &mut len,
                 &mut encrypted,
+                &mut pinserver_url,
                 &mut done,
             );
             assert_eq!(status, BHWI_OK);
@@ -722,6 +777,76 @@ mod tests {
             let mut hex: *mut c_char = ptr::null_mut();
             assert_eq!(bhwi_response_fingerprint_hex(response, &mut hex), BHWI_OK);
             assert_eq!(CStr::from_ptr(hex).to_str().unwrap(), "f5acc2fd");
+            bhwi_string_free(hex);
+            bhwi_response_free(response);
+        }
+    }
+
+    #[test]
+    fn jade_fingerprint_round_trips_without_device() {
+        unsafe {
+            let interp = bhwi_interp_new_jade(0);
+            assert!(!interp.is_null());
+            let cmd = bhwi_command_get_master_fingerprint();
+
+            let mut payload: *mut u8 = ptr::null_mut();
+            let mut len = 0usize;
+            let mut encrypted = -1i32;
+            let mut pinserver_url: *mut c_char = ptr::null_mut();
+            let status = bhwi_interp_start(
+                interp,
+                cmd,
+                &mut payload,
+                &mut len,
+                &mut encrypted,
+                &mut pinserver_url,
+            );
+            assert_eq!(status, BHWI_OK);
+            assert!(pinserver_url.is_null());
+            // Jade speaks CBOR-RPC: {"id": .., "method": "get_xpub", "params": {..}}
+            let request: serde_cbor::Value =
+                serde_cbor::from_slice(std::slice::from_raw_parts(payload, len)).unwrap();
+            let serde_cbor::Value::Map(map) = request else {
+                panic!("jade request is not a cbor map");
+            };
+            assert_eq!(
+                map.get(&serde_cbor::Value::Text("method".into())),
+                Some(&serde_cbor::Value::Text("get_xpub".into()))
+            );
+            bhwi_bytes_free(payload, len);
+
+            // BIP32 test vector 1 master xpub; its fingerprint is 3442193e.
+            let reply = serde_cbor::to_vec(&bhwi::jade::api::Response {
+                id: "1".to_string(),
+                seqlen: None,
+                seqnum: None,
+                result: Some(
+                    "xpub661MyMwAqRbcFtXgS5sYJABqqG9YLmC4Q1Rdap9gSE8NqtwybGhePY2gZ29ESFjqJoCu1Rupje8YtGqsefD265TMg7usUDFdp6W1EGMcet8".to_string(),
+                ),
+                error: None,
+            })
+            .unwrap();
+            let mut done = -1i32;
+            payload = ptr::null_mut();
+            let status = bhwi_interp_exchange(
+                interp,
+                reply.as_ptr(),
+                reply.len(),
+                &mut payload,
+                &mut len,
+                &mut encrypted,
+                &mut pinserver_url,
+                &mut done,
+            );
+            assert_eq!(status, BHWI_OK);
+            assert_eq!(done, 1);
+
+            let mut response: *mut BhwiResponse = ptr::null_mut();
+            assert_eq!(bhwi_interp_end(interp, &mut response), BHWI_OK);
+            assert_eq!(bhwi_response_kind(response), BHWI_RESP_FINGERPRINT);
+            let mut hex: *mut c_char = ptr::null_mut();
+            assert_eq!(bhwi_response_fingerprint_hex(response, &mut hex), BHWI_OK);
+            assert_eq!(CStr::from_ptr(hex).to_str().unwrap(), "3442193e");
             bhwi_string_free(hex);
             bhwi_response_free(response);
         }

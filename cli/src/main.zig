@@ -1,7 +1,8 @@
-//! bhwi-zig: a small hardware-wallet CLI where Zig owns all IO (HID/TCP
-//! transports, per-device wire framing, driving loop, persistence) and the
-//! pure protocol logic runs in Rust behind `ffi/include/bhwi.h` — one
-//! device-generic API (bhwi's common interpreter) for BitBox02 and Ledger.
+//! bhwi-zig: a small hardware-wallet CLI where Zig owns all IO (HID/TCP/serial
+//! transports, per-device wire framing, the PIN-server HTTP leg, driving loop,
+//! persistence) and the pure protocol logic runs in Rust behind
+//! `ffi/include/bhwi.h` — one device-generic API (bhwi's common interpreter)
+//! for BitBox02, Ledger and Jade.
 
 const std = @import("std");
 const Io = std.Io;
@@ -11,11 +12,13 @@ const transport = @import("transport.zig");
 const hidraw = @import("hidraw.zig");
 const hww_mod = @import("hww.zig");
 const ledger_hid = @import("ledger_hid.zig");
+const jade_mod = @import("jade.zig");
 const driver = @import("driver.zig");
 const noise_config = @import("noise_config.zig");
 
 const simulator_address = "127.0.0.1:15423"; // BitBox02 firmware simulator
 const speculos_address = "127.0.0.1:9999"; // speculos Ledger emulator (APDU port)
+const jade_address = "127.0.0.1:30121"; // Jade QEMU emulator (CBOR-RPC port)
 // Fixed seeding parameters used by bhwi's e2e tests against the BitBox simulator.
 const simulator_seed_timestamp: u32 = 1_601_450_521;
 
@@ -31,9 +34,11 @@ const usage =
     \\options:
     \\  --simulator              connect to the BitBox firmware simulator (tcp 127.0.0.1:15423)
     \\  --speculos               connect to the speculos Ledger emulator (tcp 127.0.0.1:9999)
+    \\  --jade                   connect to the Jade QEMU emulator (tcp 127.0.0.1:30121)
     \\  --tcp <addr:port>        connect over tcp (IP literal); framing follows --device
-    \\  --device <name>          bitbox (default) | ledger — for --tcp and --hidraw
+    \\  --device <name>          bitbox (default) | ledger | jade — for --tcp
     \\  --hidraw <path>          use a specific /dev/hidrawN device (kind auto-detected)
+    \\  --serial <path>          real Jade over its serial port, e.g. /dev/ttyACM0
     \\  --network <name>         bitcoin (default) | testnet | signet | regtest
     \\  --config <path>          BitBox noise pairing config file
     \\
@@ -43,8 +48,10 @@ const Mode = union(enum) {
     auto,
     simulator,
     speculos,
+    jade,
     tcp: []const u8,
     hidraw: []const u8,
+    serial: []const u8,
 };
 
 const CliCommand = union(enum) {
@@ -91,10 +98,14 @@ fn run(init: std.process.Init) !void {
             mode = .simulator;
         } else if (std.mem.eql(u8, arg, "--speculos")) {
             mode = .speculos;
+        } else if (std.mem.eql(u8, arg, "--jade")) {
+            mode = .jade;
         } else if (std.mem.eql(u8, arg, "--tcp")) {
             mode = .{ .tcp = try nextArg(args, &i) };
         } else if (std.mem.eql(u8, arg, "--hidraw")) {
             mode = .{ .hidraw = try nextArg(args, &i) };
+        } else if (std.mem.eql(u8, arg, "--serial")) {
+            mode = .{ .serial = try nextArg(args, &i) };
         } else if (std.mem.eql(u8, arg, "--device")) {
             device_flag = try parseDevice(try nextArg(args, &i));
         } else if (std.mem.eql(u8, arg, "--network")) {
@@ -121,11 +132,14 @@ fn run(init: std.process.Init) !void {
     }
     const cli_command = command orelse return error.InvalidUsage;
 
-    // Zig owns the transport: TCP to an emulator or raw HID to real hardware.
-    // Framing is per device: U2F-HID + HWW retry (BitBox), Ledger-HID or
-    // speculos length-prefixed APDUs (Ledger).
+    // Zig owns the transport: TCP to an emulator, raw HID or a serial port to
+    // real hardware. Framing is per device: U2F-HID + HWW retry (BitBox),
+    // Ledger-HID or speculos length-prefixed APDUs (Ledger), raw CBOR-RPC
+    // (Jade).
     var tcp_storage: transport.Tcp = undefined;
     var speculos_storage: transport.Speculos = undefined;
+    var jade_tcp_storage: jade_mod.JadeTcp = undefined;
+    var jade_serial_storage: jade_mod.JadeSerial = undefined;
     var hid_storage: hidraw.HidRaw = undefined;
     var hww_storage: hww_mod.Hww = undefined;
     var ledger_storage: ledger_hid.LedgerHid = undefined;
@@ -143,6 +157,11 @@ fn run(init: std.process.Init) !void {
             speculos_storage = try transport.Speculos.connect(io, speculos_address);
             break :blk speculos_storage.link();
         },
+        .jade => blk: {
+            kind = .jade;
+            jade_tcp_storage = try jade_mod.JadeTcp.connect(io, jade_address);
+            break :blk jade_tcp_storage.link();
+        },
         .tcp => |address| blk: {
             kind = device_flag orelse .bitbox;
             switch (kind) {
@@ -155,23 +174,33 @@ fn run(init: std.process.Init) !void {
                     speculos_storage = try transport.Speculos.connect(io, address);
                     break :blk speculos_storage.link();
                 },
+                .jade => {
+                    jade_tcp_storage = try jade_mod.JadeTcp.connect(io, address);
+                    break :blk jade_tcp_storage.link();
+                },
             }
         },
         .hidraw => |path| blk: {
             hid_storage = try hidraw.HidRaw.open(io, path);
             kind = device_flag orelse try hid_storage.sniffKind();
-            break :blk hidLink(&hid_storage, kind, &hww_storage, &ledger_storage);
+            break :blk try hidLink(&hid_storage, kind, &hww_storage, &ledger_storage);
+        },
+        .serial => |path| blk: {
+            kind = .jade;
+            jade_serial_storage = try jade_mod.JadeSerial.open(io, path);
+            break :blk jade_serial_storage.link();
         },
         .auto => blk: {
             const found = try hidraw.HidRaw.openAuto(io);
             hid_storage = found.dev;
             kind = found.kind;
-            break :blk hidLink(&hid_storage, kind, &hww_storage, &ledger_storage);
+            break :blk try hidLink(&hid_storage, kind, &hww_storage, &ledger_storage);
         },
     };
 
-    // BitBox needs the noise pairing session (and its persistence); Ledger is
-    // stateless — the Bitcoin app just has to be open on the device.
+    // BitBox needs the noise pairing session (and its persistence); Jade needs
+    // the auth flow (a locked device walks the PIN-server handshake); Ledger
+    // is stateless — the Bitcoin app just has to be open on the device.
     var noise: ?*ffi.Noise = null;
     defer if (noise) |n| ffi.bhwi_noise_free(n);
 
@@ -186,12 +215,19 @@ fn run(init: std.process.Init) !void {
 
         const interp = ffi.bhwi_interp_new_bitbox(noise.?, network) orelse return error.InterpInit;
         const cmd = ffi.bhwi_command_unlock(network) orelse return error.CommandInit;
-        const response = try driver.runCommand(alloc, dev, noise, interp, cmd);
+        const response = try driver.runCommand(io, alloc, dev, noise, interp, cmd);
         ffi.bhwi_response_free(response);
 
         persistNoiseConfig(io, cfg_path, noise.?) catch |err| {
             std.debug.print("warning: could not save pairing config: {s}\n", .{@errorName(err)});
         };
+    }
+
+    if (kind == .jade) {
+        const interp = ffi.bhwi_interp_new_jade(network) orelse return error.InterpInit;
+        const cmd = ffi.bhwi_command_unlock(network) orelse return error.CommandInit;
+        const response = try driver.runCommand(io, alloc, dev, null, interp, cmd);
+        ffi.bhwi_response_free(response);
     }
 
     if (cli_command == .seed) {
@@ -201,12 +237,13 @@ fn run(init: std.process.Init) !void {
         }
         // The Setup flow refuses on an initialized device; the simulator
         // persists across runs, so probe first and make seeding idempotent.
-        if (try deviceInitialized(alloc, dev, noise.?, network)) return;
+        if (try deviceInitialized(io, alloc, dev, noise.?, network)) return;
     }
 
     const interp = switch (kind) {
         .bitbox => ffi.bhwi_interp_new_bitbox(noise.?, network),
         .ledger => ffi.bhwi_interp_new_ledger(),
+        .jade => ffi.bhwi_interp_new_jade(network),
     } orelse return error.InterpInit;
 
     const cmd = switch (cli_command) {
@@ -216,7 +253,7 @@ fn run(init: std.process.Init) !void {
         .xpub => |x| ffi.bhwi_command_get_xpub(try alloc.dupeZ(u8, x.path), if (x.display) 1 else 0),
     } orelse return error.CommandInit;
 
-    const response = try driver.runCommand(alloc, dev, noise, interp, cmd);
+    const response = try driver.runCommand(io, alloc, dev, noise, interp, cmd);
     defer ffi.bhwi_response_free(response);
 
     try printResponse(io, response);
@@ -227,7 +264,7 @@ fn hidLink(
     kind: link_mod.DeviceKind,
     hww_storage: *hww_mod.Hww,
     ledger_storage: *ledger_hid.LedgerHid,
-) link_mod.Link {
+) !link_mod.Link {
     switch (kind) {
         .bitbox => {
             hww_storage.* = .{ .t = hid.transportIface() };
@@ -237,10 +274,13 @@ fn hidLink(
             ledger_storage.* = .{ .t = hid.transportIface() };
             return ledger_storage.link();
         },
+        // Jade is USB CDC serial, not HID — use --serial.
+        .jade => return error.InvalidUsage,
     }
 }
 
 fn deviceInitialized(
+    io: Io,
     alloc: std.mem.Allocator,
     dev: link_mod.Link,
     noise: *ffi.Noise,
@@ -248,7 +288,7 @@ fn deviceInitialized(
 ) !bool {
     const interp = ffi.bhwi_interp_new_bitbox(noise, network) orelse return error.InterpInit;
     const cmd = ffi.bhwi_command_get_version() orelse return error.CommandInit;
-    const response = try driver.runCommand(alloc, dev, noise, interp, cmd);
+    const response = try driver.runCommand(io, alloc, dev, noise, interp, cmd);
     defer ffi.bhwi_response_free(response);
 
     var version: ?[*:0]u8 = null;
@@ -312,6 +352,7 @@ fn nextArg(args: []const []const u8, i: *usize) ![]const u8 {
 fn parseDevice(s: []const u8) !link_mod.DeviceKind {
     if (std.mem.eql(u8, s, "bitbox")) return .bitbox;
     if (std.mem.eql(u8, s, "ledger")) return .ledger;
+    if (std.mem.eql(u8, s, "jade")) return .jade;
     return error.InvalidUsage;
 }
 

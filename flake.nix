@@ -3,8 +3,9 @@
 
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
-    # Speculos + the Ledger Bitcoin app are built by bhwi's flake; its `ledger`
-    # app is re-exported below rather than replicating that packaging here.
+    # Speculos + the Ledger Bitcoin app, and the Jade QEMU emulator + its
+    # pinserver, are built by bhwi's flake; those apps are re-exported below
+    # rather than replicating that packaging here.
     bhwi.url = "github:wizardsardine/bhwi";
   };
 
@@ -53,6 +54,9 @@
 
     apps = forSim (pkgs: {
       ledger = bhwi.apps.${pkgs.system}.ledger;
+      jade = bhwi.apps.${pkgs.system}.jade;
+      jade-init = bhwi.apps.${pkgs.system}.jade-init;
+      jade-pinserver = bhwi.apps.${pkgs.system}.jade-pinserver;
 
       bitbox = {
         type = "app";
